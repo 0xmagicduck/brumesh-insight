@@ -286,7 +286,7 @@ class CommunityMap(unittest.TestCase):
         with self.store.connect(write=True) as conn:
             conn.execute("UPDATE workers SET verified=? WHERE id=?", (verified, worker))
             for _ in range(n):
-                conn.execute("INSERT INTO checks(worker,at,job,cells,bad,maxdev,full) VALUES (?,?,?,?,?,?,?)",
+                conn.execute("INSERT INTO checks(worker,at,job,cells,bad,maxdev,whole) VALUES (?,?,?,?,?,?,?)",
                              (worker, self.now, "j", 24, bad, maxdev, int(full)))
 
     def reliability(self, token):
@@ -324,6 +324,16 @@ class CommunityMap(unittest.TestCase):
         self.record(worker, 1, full=True)
         self.assertEqual(self.reliability(self.honest), "fiable")
 
+    def test_reliability_stays_fiable_after_recovery_when_a_sampled_check_follows(self):
+        worker = self.honest.split(".")[0]
+        self.record(worker, 1, bad=1, maxdev=0.2)
+        self.record(worker, 10, full=True)
+        self.record(worker, 1)                                   # the next tile is only spot-checked
+        self.assertEqual(self.reliability(self.honest), "fiable")
+
+    def test_outlier_threshold_is_ten_times_the_tolerance(self):
+        self.assertAlmostEqual(queue.OUTLIER, 10 * coordinator.TOLERANCE)
+
     def test_three_tuple_verdict_writes_no_check_and_checks_are_pruned(self):
         self.store.claim(self.honest, self.caps)
         self.settle()
@@ -347,7 +357,7 @@ class CommunityMap(unittest.TestCase):
         first, = self.volunteer(self.cheat, 1, lie=True)
         self.verify()
         with self.store.connect() as conn:
-            row = dict(conn.execute("SELECT cells,bad,maxdev,full FROM checks WHERE worker=?", (worker,)).fetchone())
+            row = dict(conn.execute("SELECT cells,bad,maxdev,whole AS full FROM checks WHERE worker=?", (worker,)).fetchone())
         self.assertEqual((row["bad"] > 0, row["full"], round(row["maxdev"], 1)), (True, 1, 0.2))
         self.assertEqual(self.reliability(self.cheat), "nouveau")
         self.record(worker, 25)                                  # past FULL_CHECKS, clean history
