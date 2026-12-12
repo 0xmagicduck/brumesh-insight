@@ -20,6 +20,12 @@ Le calcul national utilise les processeurs logiques de l’hôte et le GPU NVIDI
 
 Démarrez `sh deploy/home/start.sh rehearsal` pour vérifier l’origine avec la base de répétition et sans lancer les tâches périodiques. Arrêtez cette instance avant de configurer la base de production et de lancer `sh deploy/home/start.sh`. Le connecteur `cloudflared` utilise le réseau hôte et son jeton de connecteur. La route web Cloudflare sert `bemeshlink.app` sur `http://127.0.0.1:8780`.
 
+## Déploiement automatique
+
+`.github/workflows/deploy.yml` se déclenche à chaque push sur `main` (et à la demande, via `workflow_dispatch`). Après la suite de tests, le job `deploy` s’exécute sur un runner GitHub auto-hébergé installé sur le serveur maison avec le libellé `brumesh-home`. Il construit l’image `home` étiquetée par le SHA, remplace le conteneur `brumesh-origin` avec `start.sh` puis exécute `python3 deploy/doks/smoke.py --home`. Le workflow échoue si ce contrôle échoue.
+
+À configurer : installer le runner sous l’utilisateur qui possède `~/.local/share/brumesh-home` et qui peut utiliser Docker, avec les libellés `self-hosted`, `linux` et `brumesh-home`, puis créer l’environnement GitHub `production`. Aucun secret GitHub n’est nécessaire, les identifiants restent dans `runtime.env`. Le déploiement ne lance pas `modal deploy` : les applications Modal restent déployées à la main.
+
 ## Publier le broker MQTT via Cloudflare Tunnel
 
 1. Dans le tunnel du serveur maison, ajoutez une **application publiée** `mqtt.bemeshlink.app` dans la zone `bemeshlink.app`, avec le chemin `^/mqtt$` et l’origine HTTP `http://127.0.0.1:8780`. L’en-tête HTTP Host peut être fixé à `bemeshlink.app` pour utiliser le point d’entrée MQTT de l’origine existante. La route crée l’alias DNS vers le tunnel. [Documentation Cloudflare](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/routing-to-tunnel/)
