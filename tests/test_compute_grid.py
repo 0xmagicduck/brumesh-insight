@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from meshinsight import accel
-from meshinsight.compute import coordinator, grid
+from meshinsight.compute import coordinator, grid, store as queue
 from meshinsight.compute.community import Community, migrate as migrate_community
 from meshinsight.compute.store import QueueError, Store
 from meshinsight.compute.worker import BlobCache, Worker, default_slots
@@ -227,11 +227,14 @@ class CommunityMap(unittest.TestCase):
         self.cheat = self.store.enroll("cpu")["token"]
         self.caps = {"slots": 1, "kernels": {grid.CATEGORY: grid.KERNEL}}
         self.distributor = coordinator.Distributor(self.store, self.spaces, tile_cells=25, local_cells=25, poll=0)
+        patcher = patch.object(queue, "CROSS_PERCENT", 0)      # no second worker unless a test asks
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def blob(self, digest):
         return grid.unpack(self.spaces.objects[grid.blob_key(digest)], digest)
 
-    def volunteer(self, token, count, *, lie=False):
+    def volunteer(self, token, count, *, lie=False, shift=0.0):
         """Claim and compute ``count`` tiles from the north, as a 2.48 worker does."""
         done = []
         for _ in range(count):
@@ -243,6 +246,8 @@ class CommunityMap(unittest.TestCase):
             values = snap.compute(task["rows"], CPU, 0)
             if lie:
                 values = [min(1.0, v + 0.2) for v in values]
+            if shift:
+                values = [min(1.0, max(0.0, v + shift)) for v in values]
             self.store.submit(token, job["id"], job["lease"], grid.encode_values(values), self.spaces.put)
             done.append(job["id"])
         return done
@@ -274,6 +279,111 @@ class CommunityMap(unittest.TestCase):
         workers = {w["id"]: w for w in self.store.dashboard()["workers"]}
         self.assertEqual(workers[self.cheat.split(".")[0]]["strikes"], 1)
         self.assertEqual(workers[self.honest.split(".")[0]]["verified"], 3)
+
+    # ---- second-worker cross-check of sampled tiles
+    def settle(self, sampled=True):
+        """One verification pass over a fresh map, as Distributor.run does between batches."""
+        from meshinsight.fastgrid import ArrayReach
+        ids, parts = self.distributor.prepare(self.reach, RADIUS, STEP, "street", QUAD, None, None, self.cells)
+        engine = ArrayReach(CPU, self.reach, terrain=None, max_samples=None)
+        self.ids, self.parts = ids, parts
+        self.index = {job: seq for seq, job in enumerate(ids)}
+        self.values = {}
+        self.stats = {"community_tiles": 0, "community_cells": 0, "rejected": 0, "checked_cells": 0, "workers": set()}
+        self.evaluate = lambda points: engine.probability([c[1] for c in points], [c[2] for c in points], "street", QUAD).tolist()
+        self.sampled = sampled
+        return ids
+
+    def verify(self):
+        self.distributor.verify(self.ids, self.index, self.parts, self.cells, self.values, self.evaluate, self.stats)
+
+    def state(self, job):
+        with self.store.connect() as conn:
+            return dict(conn.execute("SELECT status,worker,exclude,check_of,error FROM jobs WHERE id=?", (job,)).fetchone())
+
+    def points(self):
+        return {row["nickname"]: row["points"] for row in
+                Community(self.store, {"compute"}).standings("compute", "week")["scores"]}
+
+    def test_sampled_tile_waits_for_a_different_second_worker_then_publishes(self):
+        other = self.store.enroll("cpu")["token"]
+        self.store.claim(self.honest, self.caps)
+        with patch.object(queue, "CROSS_PERCENT", 100):
+            ids = self.settle()
+            first, = self.volunteer(self.honest, 1)
+            self.verify()
+        check = ids[-1]
+        self.assertEqual(len(ids), len(self.parts) + 1)
+        self.assertEqual(self.state(first)["status"], "crosscheck")
+        self.assertEqual(self.points(), {})                       # not published yet
+        held = self.state(check)
+        self.assertEqual((held["status"], held["check_of"], held["exclude"]), ("queued", first, self.state(first)["worker"]))
+        self.assertNotEqual(self.store.claim(self.honest, self.caps)["id"], check)   # never its own recompute
+        job = self.store.claim(other, self.caps)
+        self.assertEqual(job["id"], check)
+        snap = grid.Snapshot(self.blob(job["task"]["snapshot"]), self.blob)
+        self.store.submit(other, check, job["lease"], grid.encode_values(snap.compute(job["task"]["rows"], CPU, 0)), self.spaces.put)
+        with patch.object(queue, "CROSS_PERCENT", 100):
+            self.verify()
+        self.assertEqual((self.state(first)["status"], self.state(check)["status"]), ("validated", "validated"))
+        self.assertEqual(len(self.points()), 2)                   # both workers are credited
+
+    def test_disagreeing_second_worker_keeps_the_tile_out_of_the_standings(self):
+        other = self.store.enroll("cpu")["token"]
+        self.store.claim(self.honest, self.caps)
+        with patch.object(queue, "CROSS_PERCENT", 100):
+            self.settle()
+            first, = self.volunteer(self.honest, 1, shift=0.004)    # each within TOLERANCE of the recompute...
+            self.verify()
+            self.volunteer(other, 1, shift=-0.004)                 # ...but 0.008 apart
+            with patch("sys.stderr"):          # the disagreement is logged there
+                self.verify()
+        self.assertEqual(self.state(first)["status"], "quarantined")
+        self.assertEqual(self.state(first)["error"], "Désaccord du second worker")
+        self.assertNotIn(self.state(first)["worker"], [self.state(j)["worker"] for j in self.ids if self.state(j)["status"] == "validated"])
+        workers = {w["id"]: w for w in self.store.dashboard()["workers"]}
+        self.assertEqual(workers[self.honest.split(".")[0]]["strikes"], 1)
+
+    def test_failed_or_missing_second_recalculation_never_publishes(self):
+        other = self.store.enroll("cpu")["token"]
+        self.store.claim(self.honest, self.caps)
+        with patch.object(queue, "CROSS_PERCENT", 100):
+            ids = self.settle()
+            first, = self.volunteer(self.honest, 1)
+            self.verify()
+            check = ids[-1]
+            self.volunteer(other, 1, lie=True)                     # a wrong second result
+            self.verify()
+        self.assertEqual((self.state(first)["status"], self.state(first)["error"]), ("quarantined", "Second recalcul invalide"))
+        self.assertEqual(self.state(check)["status"], "quarantined")
+        # And an expired second lease: the map ends and closes the held tile.
+        self.now += 60
+        self.reach.learned.shift += 0.5
+        with patch.object(queue, "CROSS_PERCENT", 100):
+            ids = self.settle()
+            first, = self.volunteer(self.honest, 1)
+            self.verify()
+            self.store.claim(other, self.caps)                     # taken, never returned
+            self.now += 5000
+        self.store.close_tiles(ids)
+        self.assertEqual(self.state(first)["status"], "failed")
+        self.assertEqual(self.points(), {})
+
+    def test_unsampled_tiles_keep_the_current_behaviour(self):
+        self.store.claim(self.honest, self.caps)
+        ids = self.settle()
+        first, = self.volunteer(self.honest, 1)
+        self.verify()
+        self.assertEqual((len(ids), self.state(first)["status"]), (len(self.parts), "validated"))
+        self.assertEqual(len(self.points()), 1)
+
+    def test_sampling_is_reproducible_and_near_the_set_share(self):
+        ids = [queue.tasks.digest(str(n).encode()) for n in range(2000)]
+        picked = [queue.sampled(job) for job in ids]
+        self.assertEqual(picked, [queue.sampled(job) for job in ids])
+        self.assertEqual(sum(picked), 0)                           # setUp patched it off
+        with patch.object(queue, "CROSS_PERCENT", 10):
+            self.assertAlmostEqual(sum(map(queue.sampled, ids)) / len(ids), 0.10, delta=0.03)
 
     def test_late_results_lose_nothing_and_cheats_are_counted_not_suspended(self):
         self.store.claim(self.honest, self.caps)

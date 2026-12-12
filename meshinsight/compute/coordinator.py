@@ -110,7 +110,7 @@ class Distributor:
                 if online:
                     try:
                         self.verify(ids, index, parts, cells, values, evaluate, stats)
-                        taken = self.store.take(ids, self.pick(parts, budget, values))
+                        taken = self.store.take(ids[:len(parts)], self.pick(parts, budget, values))
                     except Exception as exc:
                         log(f"file indisponible, fin de carte locale : {type(exc).__name__}")
                         online, taken = False, []
@@ -123,7 +123,7 @@ class Distributor:
                     leases = {}
                     if online:
                         try:
-                            leases = self.store.leases(ids)
+                            leases = self.store.leases(ids[:len(parts)])
                         except Exception:
                             online = False
                     todo = self.endgame(parts, values, max(1, budget // 4), {index[j]: t for j, t in leases.items()})
@@ -213,13 +213,18 @@ class Distributor:
             stats["checked_cells"] += len(picked)
             settled.append((row["id"], ok, None if ok else "Cellules différentes du recalcul"))
             if ok:
+                if seq not in values:      # a second worker's copy of a sampled tile adds no cells
+                    stats["community_tiles"] += 1
+                    stats["community_cells"] += len(got)
                 values.setdefault(seq, got)
-                stats["community_tiles"] += 1
-                stats["community_cells"] += len(got)
                 stats["workers"].add(row["worker"])
             else:
                 stats["rejected"] += 1
-        self.store.verdicts(settled)        # one transaction for the batch
+        # One transaction for the batch. Sampled tiles come back with their second-worker copy,
+        # which joins ids (after the tiles) so that it is verified like any other result.
+        for check, seq in self.store.verdicts(settled) or ():
+            index[check] = seq
+            ids.append(check)
 
 
 def from_environment():
