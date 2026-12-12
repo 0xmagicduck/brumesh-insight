@@ -46,6 +46,11 @@ CREATE TABLE IF NOT EXISTS worker_activity (
 CREATE TABLE IF NOT EXISTS queue_activity (
     bucket INTEGER PRIMARY KEY, counts TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS checks (
+    id INTEGER PRIMARY KEY, worker TEXT NOT NULL, at REAL NOT NULL, job TEXT NOT NULL,
+    cells INTEGER NOT NULL, bad INTEGER NOT NULL, maxdev REAL, whole INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS compute_checks_worker ON checks(worker, id);
 CREATE TABLE IF NOT EXISTS blobs (digest TEXT PRIMARY KEY, size INTEGER NOT NULL, created REAL NOT NULL);
 """
 # Columns added after the first release: migrate() adds them to existing queues.
@@ -71,6 +76,14 @@ STALE = 3600
 # Share of the coverage tiles (picked by job id, so reproducible) whose result is published to the
 # standings only once a second, different worker recomputed it and agreed.
 CROSS_PERCENT = 10
+# Reliability of a worker, from the coordinator's recomputations of its last tiles: a tile far
+# off (OUTLIER) or two rejected ones in RELIABILITY_WINDOW make it suspect, whose tiles are then
+# recomputed in full until RELIABILITY_RECOVER clean full checks in a row.
+RELIABILITY_WINDOW = 20
+RELIABILITY_RECOVER = 10
+OUTLIER = 0.05               # 10 x coordinator.TOLERANCE
+FULL_CHECKS = 3              # first tiles of a worker, always recomputed in full
+KEEP_CHECKS = 200
 # Simultaneous leases per resource across the fleet, and per worker (its declared slots).
 CAPACITY = {"cpu": 8192, "gpu": 2048}
 MAX_SLOTS = 32
@@ -592,31 +605,71 @@ class Store:
 
     def submitted(self, ids):
         with self.connect() as conn:
-            return [dict(row) for row in conn.execute(
+            rows = [dict(row) for row in conn.execute(
                 "SELECT j.id,j.worker,j.payload,w.verified FROM jobs j JOIN workers w ON w.id=j.worker"
                 f" WHERE j.status='submitted' AND j.id IN ({','.join('?' * len(ids))}) ORDER BY j.seq", tuple(ids))]
+            history = self.histories(conn, sorted({row["worker"] for row in rows}))
+            for row in rows:
+                row["reliability"] = self.judge(row["verified"], history[row["worker"]])
+            return rows
+
+    @staticmethod
+    def histories(conn, workers):
+        """{worker: [(bad, maxdev, whole)] newest first, RELIABILITY_WINDOW rows} in one query."""
+        out = {worker: [] for worker in workers}
+        if workers:
+            for row in conn.execute(
+                    "SELECT worker,bad,maxdev,whole FROM (SELECT worker,bad,maxdev,whole,"
+                    " ROW_NUMBER() OVER (PARTITION BY worker ORDER BY id DESC) AS n FROM checks"
+                    f" WHERE worker IN ({','.join('?' * len(workers))})) t WHERE n<=? ORDER BY worker,n",
+                    (*workers, RELIABILITY_WINDOW)):
+                out[row["worker"]].append((row["bad"], row["maxdev"], row["whole"]))
+        return out
+
+    @staticmethod
+    def judge(verified, last):
+        """``nouveau`` (its first tiles), ``suspect`` (far-off or repeatedly rejected tiles lately)
+        or ``fiable``. Not a suspension: the owner decides in /admin. ``last``: newest first.
+        Checks older than ten clean full ones in a row no longer count: a recovered worker stays so."""
+        if verified < FULL_CHECKS:
+            return "nouveau"
+        for start in range(len(last) - RELIABILITY_RECOVER + 1):
+            if all(whole and not bad for bad, _, whole in last[start:start + RELIABILITY_RECOVER]):
+                last = last[:start]
+                break
+        rejected = sum(1 for bad, _, _ in last if bad)
+        return "suspect" if rejected >= 2 or any((dev or 0) > OUTLIER for _, dev, _ in last) else "fiable"
+
+    def reliability(self, conn, worker, verified=None):
+        if verified is None:
+            verified = conn.execute("SELECT verified FROM workers WHERE id=?", (worker,)).fetchone()["verified"]
+        return self.judge(verified, self.histories(conn, [worker])[worker])
 
     def verdict(self, job_id, ok, reason=None):
         self.verdicts([(job_id, ok, reason)])
 
     def verdicts(self, items):
-        """Settle checked tiles, ``(job, ok, reason)`` each, in one transaction and a handful of
-        statements whatever their number: one by one, 266 tiles cost ~500 s of round trips to the
-        managed database from the home origin (2026-12-11)."""
+        """Settle checked tiles, ``(job, ok, reason)`` or ``(job, ok, reason, stats)`` each, in one
+        transaction and a handful of statements whatever their number: one by one, 266 tiles cost
+        ~500 s of round trips to the managed database from the home origin (2026-12-11).
+        ``stats`` is ``(cells checked, cells off, largest deviation, checked in full)``."""
         if not items:
             return []
+        items = [(*item, None) if len(item) == 3 else item for item in items]
         from .grid import CATEGORY
         with self.connect(write=True) as conn:
             now = self.clock()
-            ids = [job for job, _, _ in items]
+            ids = [item[0] for item in items]
             owner = {row["id"]: row for row in conn.execute(
                 "SELECT id,worker,check_of,payload,result_hash,cost,seq,kernel,spec,input_hash FROM jobs"
                 f" WHERE status='submitted' AND id IN ({','.join('?' * len(ids))})", tuple(ids))}
-            groups, verified, struck, held, checks, final = {}, {}, [], [], [], {}
-            for job, ok, reason in items:
+            groups, verified, struck, held, checks, final, recorded = {}, {}, [], [], [], {}, []
+            for job, ok, reason, stats in items:
                 if job not in owner:
                     continue
                 row = owner[job]
+                if stats:
+                    recorded.append((row["worker"], now, job, stats[0], stats[1], stats[2], int(stats[3])))
                 groups.setdefault(("validated", None) if ok else ("quarantined", reason), []).append(job)
                 if ok:
                     verified[row["worker"]] = verified.get(row["worker"], 0) + 1
@@ -646,6 +699,12 @@ class Store:
                 checks.append((check, row["seq"]))
             for first, (ok, second) in final.items():
                 self.cross_settle(conn, now, first, ok, second, struck)
+            if recorded:
+                conn.executemany("INSERT INTO checks(worker,at,job,cells,bad,maxdev,whole) VALUES (?,?,?,?,?,?,?)", recorded)
+                for worker in {record[0] for record in recorded}:
+                    conn.execute("DELETE FROM checks WHERE worker=? AND id NOT IN"
+                                 " (SELECT id FROM checks WHERE worker=? ORDER BY id DESC LIMIT ?)",
+                                 (worker, worker, KEEP_CHECKS))
             for worker, count in verified.items():
                 conn.execute("UPDATE workers SET verified=verified+? WHERE id=?", (count, worker))
             for worker in struck:
@@ -769,14 +828,23 @@ class Store:
         with self.connect(write=True) as conn:
             self.expire(conn, self.clock())
 
+    def worker_rows(self, conn):
+        rows = [dict(row) for row in conn.execute(
+            "SELECT id,alias,trust,resource,status,visible,created,seen,caps,strikes,verified"
+            " FROM workers ORDER BY created DESC LIMIT 200")]
+        history = self.histories(conn, [row["id"] for row in rows])
+        for row in rows:
+            last = history[row["id"]]
+            row["reliability"] = self.judge(row["verified"], last)
+            row["maxdev"] = max((dev for _, dev, _ in last if dev is not None), default=None)
+        return rows
+
     def dashboard(self):
         with self.connect(write=True) as conn:
             now = self.clock()
             self.expire(conn, now)
             return {
-                "workers": [dict(row) for row in conn.execute(
-                    "SELECT id,alias,trust,resource,status,visible,created,seen,caps,strikes,verified"
-                    " FROM workers ORDER BY created DESC LIMIT 200")],
+                "workers": self.worker_rows(conn),
                 "jobs": [dict(row) for row in conn.execute(
                     "SELECT id,category,resource,status,attempts,created,queued,started,ended,worker,error,cost"
                     " FROM jobs ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'submitted' THEN 1 WHEN 'queued' THEN 2"

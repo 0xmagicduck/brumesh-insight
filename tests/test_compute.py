@@ -379,6 +379,10 @@ class QueueTests(QueueFixture, unittest.TestCase):
             self.assertTrue(worker_module.healthy())
             self.assertFalse(worker_module.healthy(max_age=-1))
 
+    def test_dashboard_exposes_worker_reliability(self):
+        worker = self.store.dashboard()["workers"][0]
+        self.assertEqual((worker["reliability"], worker["maxdev"]), ("nouveau", None))
+
 
 class TilingTests(unittest.TestCase):
     def test_tiles_share_terrain_clutter_and_centered_model(self):

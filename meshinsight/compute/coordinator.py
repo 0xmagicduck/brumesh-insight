@@ -16,7 +16,6 @@ from .grid import CATEGORY, KERNEL, TILE_CELLS, blob_key, canonical, decode_valu
 
 TOLERANCE = 0.005            # GPU (FP32 terrain profiles) against CPU (FP64): < 2e-3 in tests
 SPOT_CELLS = 24
-FULL_CHECKS = 3
 LOCAL_CELLS = {"gpu": 120_000, "cpu": 6_000}
 # The site's own rate (cells/s; the CPU one per thread): the home RTX 2070 SUPER does the national
 # map in 321 s. Sharing costs the analysis ~25 % (queue round trips, a slower engine inside the
@@ -195,23 +194,26 @@ class Distributor:
             try:
                 got = decode_values(json.loads(row["payload"]), b - a)
             except (ValueError, TypeError):
-                settled.append((row["id"], False, "Résultat illisible"))
+                settled.append((row["id"], False, "Résultat illisible", (0, 1, None, False)))
                 stats["rejected"] += 1
                 continue
-            full = row["verified"] < FULL_CHECKS
+            full = row["reliability"] != "fiable"
             picked = list(range(b - a)) if full else sorted(draw.sample(range(b - a), min(SPOT_CELLS, b - a)))
-            checks.append((row, seq, got, picked))
+            checks.append((row, seq, got, picked, full))
         if not checks:
             self.store.verdicts(settled)
             return
-        ref = evaluate([cells[parts[seq][2] + k] for _, seq, _, picked in checks for k in picked])
+        ref = evaluate([cells[parts[seq][2] + k] for _, seq, _, picked, _ in checks for k in picked])
         offset = 0
-        for row, seq, got, picked in checks:
+        for row, seq, got, picked, full in checks:
             mine = ref[offset:offset + len(picked)]
             offset += len(picked)
-            ok = all(abs(got[k] - r) <= TOLERANCE for k, r in zip(picked, mine))
+            gaps = [abs(got[k] - r) for k, r in zip(picked, mine)]
+            bad = sum(gap > TOLERANCE for gap in gaps)
+            ok = bad == 0
             stats["checked_cells"] += len(picked)
-            settled.append((row["id"], ok, None if ok else "Cellules différentes du recalcul"))
+            settled.append((row["id"], ok, None if ok else "Cellules différentes du recalcul",
+                            (len(picked), bad, max(gaps, default=0.0), full)))
             if ok:
                 if seq not in values:      # a second worker's copy of a sampled tile adds no cells
                     stats["community_tiles"] += 1

@@ -280,6 +280,105 @@ class CommunityMap(unittest.TestCase):
         self.assertEqual(workers[self.cheat.split(".")[0]]["strikes"], 1)
         self.assertEqual(workers[self.honest.split(".")[0]]["verified"], 3)
 
+    # ---- worker reliability (history of the coordinator's recomputations)
+    def record(self, worker, n, *, bad=0, maxdev=0.001, full=False, verified=3):
+        """n checks for a worker, newest last, as Store.verdicts writes them."""
+        with self.store.connect(write=True) as conn:
+            conn.execute("UPDATE workers SET verified=? WHERE id=?", (verified, worker))
+            for _ in range(n):
+                conn.execute("INSERT INTO checks(worker,at,job,cells,bad,maxdev,whole) VALUES (?,?,?,?,?,?,?)",
+                             (worker, self.now, "j", 24, bad, maxdev, int(full)))
+
+    def reliability(self, token):
+        worker = token.split(".")[0]
+        with self.store.connect() as conn:
+            return self.store.reliability(conn, worker)
+
+    def test_reliability_new_worker_is_nouveau(self):
+        self.assertEqual(self.reliability(self.honest), "nouveau")
+
+    def test_reliability_honest_fp32_deviation_stays_fiable(self):
+        self.record(self.honest.split(".")[0], 30, maxdev=0.004)
+        self.assertEqual(self.reliability(self.honest), "fiable")
+
+    def test_reliability_outlier_makes_suspect(self):
+        worker = self.honest.split(".")[0]
+        self.record(worker, 5)
+        self.record(worker, 1, bad=1, maxdev=0.2, verified=3)
+        self.record(worker, 5)
+        self.assertEqual(self.reliability(self.honest), "suspect")
+
+    def test_reliability_two_rejected_tiles_make_suspect_one_does_not(self):
+        worker = self.honest.split(".")[0]
+        self.record(worker, 1, bad=1, maxdev=0.01)
+        self.record(worker, 5)
+        self.assertEqual(self.reliability(self.honest), "fiable")
+        self.record(worker, 1, bad=1, maxdev=0.01)
+        self.assertEqual(self.reliability(self.honest), "suspect")
+
+    def test_reliability_recovers_after_ten_clean_full_checks(self):
+        worker = self.honest.split(".")[0]
+        self.record(worker, 1, bad=1, maxdev=0.2)
+        self.record(worker, 9, full=True)
+        self.assertEqual(self.reliability(self.honest), "suspect")
+        self.record(worker, 1, full=True)
+        self.assertEqual(self.reliability(self.honest), "fiable")
+
+    def test_reliability_stays_fiable_after_recovery_when_a_sampled_check_follows(self):
+        worker = self.honest.split(".")[0]
+        self.record(worker, 1, bad=1, maxdev=0.2)
+        self.record(worker, 10, full=True)
+        self.record(worker, 1)                                   # the next tile is only spot-checked
+        self.assertEqual(self.reliability(self.honest), "fiable")
+
+    def test_outlier_threshold_is_ten_times_the_tolerance(self):
+        self.assertAlmostEqual(queue.OUTLIER, 10 * coordinator.TOLERANCE)
+
+    def test_three_tuple_verdict_writes_no_check_and_checks_are_pruned(self):
+        self.store.claim(self.honest, self.caps)
+        self.settle()
+        first, = self.volunteer(self.honest, 1)
+        self.store.verdicts([(first, True, None)])
+        self.assertEqual(self.state(first)["status"], "validated")
+        with self.store.connect() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM checks").fetchone()[0], 0)
+        worker = self.honest.split(".")[0]
+        self.record(worker, queue.KEEP_CHECKS + 5)
+        second, = self.volunteer(self.honest, 1)
+        self.store.verdicts([(second, True, None, (24, 0, 0.0, True))])
+        with self.store.connect() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM checks WHERE worker=?", (worker,)).fetchone()[0],
+                             queue.KEEP_CHECKS)
+
+    def test_verify_records_deviation_and_checks_suspects_in_full(self):
+        worker = self.cheat.split(".")[0]
+        self.store.claim(self.cheat, self.caps)
+        self.settle()
+        first, = self.volunteer(self.cheat, 1, lie=True)
+        self.verify()
+        with self.store.connect() as conn:
+            row = dict(conn.execute("SELECT cells,bad,maxdev,whole AS full FROM checks WHERE worker=?", (worker,)).fetchone())
+        self.assertEqual((row["bad"] > 0, row["full"], round(row["maxdev"], 1)), (True, 1, 0.2))
+        self.assertEqual(self.reliability(self.cheat), "nouveau")
+        self.record(worker, 25)                                  # past FULL_CHECKS, clean history
+        self.record(worker, 1, bad=1, maxdev=0.2)
+        self.settle()
+        second, = self.volunteer(self.cheat, 1)
+        self.verify()
+        self.assertEqual(self.stats["checked_cells"], self.parts[self.index[second]][3] - self.parts[self.index[second]][2])
+
+    def test_unreadable_payload_counts_as_a_rejected_check(self):
+        worker = self.honest.split(".")[0]
+        self.store.claim(self.honest, self.caps)
+        self.settle()
+        first, = self.volunteer(self.honest, 1)
+        with self.store.connect(write=True) as conn:
+            conn.execute("UPDATE jobs SET payload='{}' WHERE id=?", (first,))
+        self.verify()
+        with self.store.connect() as conn:
+            row = dict(conn.execute("SELECT cells,bad FROM checks WHERE worker=?", (worker,)).fetchone())
+        self.assertEqual(row, {"cells": 0, "bad": 1})
+
     # ---- second-worker cross-check of sampled tiles
     def settle(self, sampled=True):
         """One verification pass over a fresh map, as Distributor.run does between batches."""
