@@ -257,7 +257,10 @@ function renderRack(data) {
       el("div", {class: "meter"},
         el("span", {text: plural(worker.verified ?? 0, "tuile vérifiée", "tuiles vérifiées")}),
         el("small", {class: worker.strikes ? "fault" : null,
-          text: worker.strikes ? plural(worker.strikes, "faute", "fautes") : "Aucune faute"})),
+          text: worker.strikes ? plural(worker.strikes, "faute", "fautes") : "Aucune faute"}),
+        el("small", {class: worker.reliability === "suspect" ? "fault" : null,
+          text: {nouveau: "Nouveau", fiable: "Fiable", suspect: "Suspect"}[worker.reliability]
+            + (worker.maxdev > 0.005 ? ", écart " + worker.maxdev.toFixed(3) : "")})),
       actions);
   });
 
