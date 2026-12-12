@@ -54,6 +54,7 @@ COLUMNS = (
     ("workers", "verified", "INTEGER NOT NULL DEFAULT 0"),
     ("jobs", "kernel", "TEXT NOT NULL DEFAULT ''"), ("jobs", "seq", "INTEGER NOT NULL DEFAULT 0"),
     ("jobs", "cost", "INTEGER NOT NULL DEFAULT 1"), ("jobs", "spec", "TEXT"), ("jobs", "payload", "TEXT"),
+    ("jobs", "exclude", "TEXT"), ("jobs", "check_of", "TEXT"),
 )
 INDEXES = "CREATE INDEX IF NOT EXISTS compute_jobs_tiles ON jobs(status, kernel, seq);"
 
@@ -67,6 +68,9 @@ MAX_TOTAL_ATTEMPTS = 9
 QUOTA = {"trusted": 20000, "volunteer": 6000}
 ENROLL_PER_HOUR = 60
 STALE = 3600
+# Share of the coverage tiles (picked by job id, so reproducible) whose result is published to the
+# standings only once a second, different worker recomputed it and agreed.
+CROSS_PERCENT = 10
 # Simultaneous leases per resource across the fleet, and per worker (its declared slots).
 CAPACITY = {"cpu": 8192, "gpu": 2048}
 MAX_SLOTS = 32
@@ -84,6 +88,11 @@ DB_IDLE = 240
 _DB_POOL: list = []
 _DB_POOL_LOCK = threading.Lock()
 SNAPSHOT_EVERY = 10          # seconds between two queue snapshots for the admin charts
+
+
+def sampled(job_id):
+    """Reproducible pick of the tiles a second worker must confirm (job ids are sha256 hex)."""
+    return int(job_id[:8], 16) % 100 < CROSS_PERCENT
 
 
 def _pooled():
@@ -372,8 +381,9 @@ class Store:
             marks = ",".join("?" * len(kernels))
             job = conn.execute("SELECT * FROM jobs WHERE status='queued' AND (resource=? OR resource='any')"
                                f" AND (public=1 OR ?=1) AND (kernel='' OR kernel IN ({marks}))"
-                               " ORDER BY seq,queued,id LIMIT 1",
-                               (worker["resource"], int(worker["trust"] == "trusted"), *kernels)).fetchone()
+                               " AND (exclude IS NULL OR exclude<>?) ORDER BY seq,queued,id LIMIT 1",
+                               (worker["resource"], int(worker["trust"] == "trusted"), *kernels,
+                                worker["id"])).fetchone()
             if job is None:
                 return None
             lease = secrets.token_urlsafe(32)
@@ -594,40 +604,89 @@ class Store:
         statements whatever their number: one by one, 266 tiles cost ~500 s of round trips to the
         managed database from the home origin (2026-12-11)."""
         if not items:
-            return
+            return []
+        from .grid import CATEGORY
         with self.connect(write=True) as conn:
             now = self.clock()
             ids = [job for job, _, _ in items]
-            owner = {row["id"]: row["worker"] for row in conn.execute(
-                f"SELECT id,worker FROM jobs WHERE status='submitted' AND id IN ({','.join('?' * len(ids))})",
-                tuple(ids))}
-            groups, verified, struck = {}, {}, []
+            owner = {row["id"]: row for row in conn.execute(
+                "SELECT id,worker,check_of,payload,result_hash,cost,seq,kernel,spec,input_hash FROM jobs"
+                f" WHERE status='submitted' AND id IN ({','.join('?' * len(ids))})", tuple(ids))}
+            groups, verified, struck, held, checks, final = {}, {}, [], [], [], {}
             for job, ok, reason in items:
                 if job not in owner:
                     continue
+                row = owner[job]
                 groups.setdefault(("validated", None) if ok else ("quarantined", reason), []).append(job)
                 if ok:
-                    verified[owner[job]] = verified.get(owner[job], 0) + 1
+                    verified[row["worker"]] = verified.get(row["worker"], 0) + 1
                 else:
-                    struck.append(owner[job])
+                    struck.append(row["worker"])
+                if row["check_of"]:        # the second worker's verdict settles the first one's tile
+                    final[row["check_of"]] = (ok, row)
+                elif ok and sampled(job):
+                    held.append(row)
             # ended stays the submission time: capacity() measures the worker, not how long the
             # coordinator took to get to the tile (62 s against 4 s for a Vast.ai GPU, 2026-12-11).
             for (status, reason), jobs in groups.items():
-                conn.execute("UPDATE jobs SET status=?,ended=COALESCE(ended,?),payload=NULL,error=?"
-                             f" WHERE id IN ({','.join('?' * len(jobs))})", (status, now, reason, *jobs))
+                held_ids = {row["id"] for row in held}
+                for keep, subset in ((True, [j for j in jobs if j in held_ids]), (False, [j for j in jobs if j not in held_ids])):
+                    if subset:       # a sampled tile keeps its result and waits for the second worker
+                        conn.execute("UPDATE jobs SET status=?,ended=COALESCE(ended,?),"
+                                     f"{'' if keep else 'payload=NULL,'}error=?"
+                                     f" WHERE id IN ({','.join('?' * len(subset))})",
+                                     ("crosscheck" if keep else status, now, reason, *subset))
+            for row in held:
+                check = tasks.digest(tasks.encode(["check", row["id"]]))
+                conn.execute("INSERT INTO jobs(id,category,resource,public,input_key,input_hash,expected,status,created,queued,"
+                             "kernel,seq,cost,spec,exclude,check_of) VALUES (?,?,'any',1,'',?,'','queued',?,?,?,?,?,?,?,?)"
+                             " ON CONFLICT(id) DO NOTHING",
+                             (check, CATEGORY, row["input_hash"], now, now, row["kernel"], row["seq"],
+                              row["cost"], row["spec"], row["worker"], row["id"]))
+                checks.append((check, row["seq"]))
+            for first, (ok, second) in final.items():
+                self.cross_settle(conn, now, first, ok, second, struck)
             for worker, count in verified.items():
                 conn.execute("UPDATE workers SET verified=verified+? WHERE id=?", (count, worker))
             for worker in struck:
                 self.strike(conn, worker, now)
             if groups:
                 self.snapshot_queue(conn, now)
+            return checks
+
+    @staticmethod
+    def cross_settle(conn, now, first_id, ok, second, struck):
+        """Publish the sampled tile (status validated) only if the second worker's result agrees
+        with the first's; otherwise it stays out of the standings and the disagreement is logged."""
+        from .coordinator import TOLERANCE, log
+        from .grid import decode_values
+        first = conn.execute("SELECT worker,payload,result_hash,spec FROM jobs WHERE id=? AND status='crosscheck'",
+                             (first_id,)).fetchone()
+        if first is None:
+            return
+        agree = False
+        if ok:
+            cells = json.loads(first["spec"])["cells"]
+            a = decode_values(json.loads(first["payload"]), cells)
+            b = decode_values(json.loads(second["payload"]), cells)
+            agree = all(abs(x - y) <= TOLERANCE for x, y in zip(a, b))
+        if agree:
+            conn.execute("UPDATE jobs SET status='validated',payload=NULL,error=NULL WHERE id=?", (first_id,))
+            return
+        reason = "Désaccord du second worker" if ok else "Second recalcul invalide"
+        log(f"validation croisée refusée : tâche {first_id[:12]}, workers {first['worker'][:8]} / "
+            f"{second['worker'][:8]}, résultats {(first['result_hash'] or '')[:12]} / "
+            f"{(second['result_hash'] or '')[:12]} : {reason}")
+        conn.execute("UPDATE jobs SET status='quarantined',payload=NULL,error=? WHERE id=?", (reason, first_id))
+        if ok:
+            struck.append(first["worker"])
 
     def close_tiles(self, ids):
         """The map is assembled: tiles still out are no longer needed (no credit, no strike)."""
         with self.connect(write=True) as conn:
             now = self.clock()
             conn.execute(f"UPDATE jobs SET status='failed',ended=?,expires=NULL,payload=NULL,error='Carte terminée'"
-                         f" WHERE status IN ('queued','running','submitted') AND id IN ({','.join('?' * len(ids))})",
+                         f" WHERE status IN ('queued','running','submitted','crosscheck') AND id IN ({','.join('?' * len(ids))})",
                          (now, *ids))
             self.snapshot_queue(conn, now)
 
@@ -637,7 +696,7 @@ class Store:
         with self.connect(write=True) as conn:
             now = self.clock()
             conn.execute("UPDATE jobs SET status='failed',ended=?,expires=NULL,payload=NULL,error='Carte abandonnée'"
-                         " WHERE kernel<>'' AND status IN ('queued','running','submitted','local') AND created<?"
+                         " WHERE kernel<>'' AND status IN ('queued','running','submitted','local','crosscheck') AND created<?"
                          " AND ended IS NULL", (now, now - STALE))
             cursor = conn.execute("DELETE FROM jobs WHERE kernel<>'' AND status IN ('local','failed') AND ended<?",
                                   (now - older,))
