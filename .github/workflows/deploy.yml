@@ -1,0 +1,47 @@
+# Deploys main to the home server (deploy/home/README.md). The deploy job runs on the self-hosted
+# runner installed on that host: it reads the host's own runtime.env, so GitHub holds no secret.
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: brumesh-home-production
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+      - run: python -m unittest discover -s tests
+
+  deploy:
+    needs: test
+    runs-on: [self-hosted, linux, brumesh-home]
+    environment: production
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Build the home image
+        run: docker build --target home -t "bemeshlink-home:$GITHUB_SHA" -f deploy/doks/Dockerfile .
+      - name: Restart the origin on the new image
+        run: |
+          docker rm -f brumesh-origin
+          BRUMESH_HOME_IMAGE="bemeshlink-home:$GITHUB_SHA" sh deploy/home/start.sh
+      - name: Check the national site
+        run: python3 deploy/doks/smoke.py --home --attempts 12
